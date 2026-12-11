@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#191919">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Fırın">
+<title>Fırın Bilgi Arayüzü</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div>
+    <h1 id="kilnName">Fırın</h1>
+    <div class="sub"><span id="conn" class="conn">● Bağlanıyor…</span> <span id="simTag" class="tag" hidden>SİMÜLASYON</span></div>
+  </div>
+  <div id="statusBadge" class="badge">—</div>
+</header>
+
+<main>
+  <!-- ANA EKRAN -->
+  <section id="tab-home" class="tab active">
+    <div class="hero">
+      <div class="hero-label">Fırın sıcaklığı</div>
+      <div class="hero-val"><span id="pv">—</span><small>°C</small></div>
+      <div class="hero-sub">Set <b id="sp">—</b> °C · Sapma <b id="dev">—</b></div>
+    </div>
+
+    <div id="alarms" class="alarms"></div>
+
+    <div class="grid">
+      <div class="tile"><div class="tl">Isıtma hızı</div><div class="tv"><span id="rate">—</span><small>°C/sa</small></div></div>
+      <div class="tile"><div class="tl">Çıkış (güç)</div><div class="tv"><span id="out">—</span><small>%</small></div><div class="ts" id="powerNow"></div></div>
+      <div class="tile"><div class="tl">Program / Segment</div><div class="tv"><span id="prog">—</span></div><div class="ts" id="segTarget"></div></div>
+      <div class="tile"><div class="tl" id="etaLabel">Adım bitimine kalan</div><div class="tv"><span id="eta">—</span></div><div class="ts" id="segRemain"></div></div>
+      <div class="tile"><div class="tl">Pişirim enerjisi</div><div class="tv"><span id="kwh">—</span><small>kWh</small></div><div class="ts" id="cost"></div></div>
+      <div class="tile"><div class="tl">Pişirim süresi</div><div class="tv"><span id="dur">—</span></div><div class="ts" id="maxpv"></div></div>
+    </div>
+
+    <div id="zoneBox" class="zone" hidden></div>
+    <div id="coneBox" class="cone" hidden></div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Sıcaklık eğrisi</h2>
+        <div class="seg" id="range">
+          <button data-m="60">1 sa</button><button data-m="360" class="on">6 sa</button><button data-m="1440">24 sa</button><button data-m="2880">48 sa</button>
+        </div>
+      </div>
+      <div class="legend"><span class="sw s1"></span>Ölçülen (PV) <span class="sw s2 dash"></span>Set (SP)</div>
+      <div class="chart-wrap"><canvas id="chartT" height="220"></canvas><div class="tip" id="tipT" hidden></div></div>
+      <h3 class="mini">Çıkış %</h3>
+      <div class="chart-wrap"><canvas id="chartO" height="90"></canvas></div>
+      <details class="tbl"><summary>Tablo görünümü</summary><div id="histTable"></div></details>
+    </div>
+    <div class="foot" id="lastUpd"></div>
+  </section>
+
+  <!-- KAYITLAR -->
+  <section id="tab-logs" class="tab">
+    <div class="card"><h2>Pişirim oturumları</h2><div id="sessions">—</div></div>
+    <div class="card"><h2>Kayıt dosyaları (CSV)</h2><div id="logs">—</div></div>
+  </section>
+
+  <!-- HESAPLAYICI -->
+  <section id="tab-calc" class="tab">
+    <div class="card">
+      <h2>Segment süresi</h2>
+      <p class="hint">t (sa) = |T<sub>hedef</sub> − T<sub>başlangıç</sub>| ÷ hız (°C/sa)</p>
+      <div class="form">
+        <label>Başlangıç °C<input type="number" id="c1a" value="600"></label>
+        <label>Hedef °C<input type="number" id="c1b" value="1000"></label>
+        <label>Hız °C/sa<input type="number" id="c1c" value="150"></label>
+      </div>
+      <div class="res" id="c1r"></div>
+    </div>
+    <div class="card">
+      <h2>Enerji ve maliyet</h2>
+      <p class="hint">E (kWh) = P (kW) × ortalama çıkış (%) ÷ 100 × t (sa) · Maliyet = E × birim fiyat</p>
+      <div class="form">
+        <label>Fırın gücü kW<input type="number" id="c2p" value="30"></label>
+        <label>Ort. çıkış %<input type="number" id="c2o" value="55"></label>
+        <label>Süre sa<input type="number" id="c2t" value="12"></label>
+        <label>Birim fiyat<input type="number" id="c2f" value="3.5" step="0.01"></label>
+        <label>Yük kg<input type="number" id="c2k" value="0"></label>
+      </div>
+      <div class="res" id="c2r"></div>
+    </div>
+    <div class="card">
+      <h2>Program planlayıcı</h2>
+      <p class="hint">Segmentleri girin; toplam süre ve tahmini enerji hesaplanır.</p>
+      <table class="plan" id="planTbl"><thead><tr><th>Hedef °C</th><th>Hız °C/sa</th><th>Bekleme dk</th><th></th></tr></thead><tbody></tbody></table>
+      <div class="row"><button id="planAdd" class="btn">+ Segment</button><label class="inline">Başlangıç °C <input type="number" id="planStart" value="25"></label></div>
+      <div class="res" id="planRes"></div>
+    </div>
+  </section>
+
+  <!-- TANI / AYARLAR -->
+  <section id="tab-diag" class="tab">
+    <div class="card">
+      <h2>Bağlantı</h2>
+      <div class="form">
+        <label>Ağ geçidi adresi<input id="setUrl" placeholder="boş = bu sunucu"></label>
+        <label>Erişim anahtarı<input id="setKey" type="password" autocomplete="off"></label>
+        <label>Yenileme (sn)<input id="setPoll" type="number" value="3" min="1"></label>
+      </div>
+      <label class="chk"><input type="checkbox" id="setSound"> Kritik alarmda ses ve titreşim</label>
+      <button class="btn" id="saveSet">Kaydet</button>
+      <div id="cfgInfo" class="hint"></div>
+    </div>
+    <div class="card">
+      <h2>Register tarayıcı (saha doğrulaması)</h2>
+      <p class="hint">Cihazdan ham değerleri <b>yalnızca okur</b>. Fırın ekranındaki değerle eşleşen adresi bulup <code>config.json</code> içine yazın.</p>
+      <div class="form">
+        <label>Başlangıç adresi<input type="number" id="scStart" value="0" min="0"></label>
+        <label>Adet<input type="number" id="scCount" value="20" min="1" max="60"></label>
+        <label>Fonksiyon<select id="scFc"><option value="3">03 Holding</option><option value="1">01 Coil (bit)</option><option value="4">04 Input</option></select></label>
+      </div>
+      <button class="btn" id="scGo">Tara</button>
+      <div id="scRes"></div>
+    </div>
+    <div class="card"><h2>Ham değerler</h2><div id="rawVals"></div></div>
+  </section>
+</main>
+
+<nav class="tabs">
+  <button data-tab="home" class="on"><svg viewBox="0 0 24 24"><path d="M12 3c2 4 6 6 6 11a6 6 0 0 1-12 0c0-3 2-5 3-7 1 2 2 3 3 3 0-2-1-4 0-7z"/></svg>Fırın</button>
+  <button data-tab="logs"><svg viewBox="0 0 24 24"><path d="M5 4h14v16H5zM8 8h8M8 12h8M8 16h5"/></svg>Kayıtlar</button>
+  <button data-tab="calc"><svg viewBox="0 0 24 24"><path d="M6 3h12v18H6zM9 7h6M9 11h1M12 11h1M15 11h0M9 15h1M12 15h1M9 18h1M12 18h1M15 15v3"/></svg>Hesap</button>
+  <button data-tab="diag"><svg viewBox="0 0 24 24"><path d="M4 12h4l2-5 4 10 2-5h4"/></svg>Tanı</button>
+</nav>
+<script src="app.js"></script>
+</body>
+</html>
