@@ -13,7 +13,80 @@ const nf = (v, d = 0) => v == null || isNaN(v) ? '—' : Number(v).toLocaleStrin
 const hm = min => { if (min == null) return '—'; min = Math.round(min); const h = Math.floor(min / 60), m = min % 60; return h ? `${h} sa ${m} dk` : `${m} dk`; };
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 
+/* ------------------------------------------------------------ veri kaynağı: yerel ağ geçidi (HTTP) veya MQTT bulut (ESP32) */
+S.mode = localStorage.getItem('mode') || (location.protocol === 'https:' ? 'mqtt' : 'http');
+S.mq = { url: localStorage.getItem('mqUrl') || '', user: localStorage.getItem('mqUser') || '', pass: localStorage.getItem('mqPass') || '', dev: localStorage.getItem('devId') || 'firin1' };
+const M = { c: null, status: null, config: null, sessions: [], online: null, lastMsg: 0, waiters: {}, retry: null };
+const pfx = () => 'firin/' + S.mq.dev + '/';
+const fmtDT = ms => ms ? new Date(ms).toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
+
+function mqttRetry(ms) { clearTimeout(M.retry); M.retry = setTimeout(mqttStart, ms); }
+async function mqttStart() {
+  clearTimeout(M.retry);
+  if (M.c) { M.c.onClose = () => { }; M.c.close(); M.c = null; }
+  if (S.mode !== 'mqtt') return;
+  if (!S.mq.url) { setConn(false, 'Tanı sekmesinden bulut sunucu bilgilerini girin'); return; }
+  setConn(false, 'buluta bağlanıyor…');
+  const c = new MiniMqtt(S.mq.url, { username: S.mq.user, password: S.mq.pass });
+  c.onMessage = mqttMsg;
+  c.onClose = () => { if (M.c === c) M.c = null; setConn(false, 'bulut bağlantısı yok, yeniden deneniyor'); mqttRetry(8000); };
+  try {
+    await c.connect();
+    M.c = c;
+    c.subscribe(pfx() + '#');
+    setTimeout(() => { if (M.c) { M.c.publish(pfx() + 'cmd', JSON.stringify({ cmd: 'refresh' })); loadHistory(); } }, 800);
+  } catch (e) { setConn(false, e.message); mqttRetry(10000); }
+}
+function mqttMsg(topic, text) {
+  if (!topic.startsWith(pfx())) return;
+  const t = topic.slice(pfx().length);
+  if (t === 'online') { M.online = text === '1'; mqttCheck(); return; }
+  if (t === 'cmd') return;
+  let d; try { d = JSON.parse(text); } catch (e) { return; }
+  if (t === 'status') {
+    M.lastMsg = Date.now();
+    if (!d.time) d.time = Date.now();
+    if (M.config && M.config.labels) d.labels = M.config.labels;
+    M.status = d; S.status = d; render(d); mqttCheck();
+  } else if (t === 'config') { M.config = d; applyConfig(d); }
+  else if (t === 'sessions') { M.sessions = Array.isArray(d) ? d : []; }
+  else if (t === 'history' || t === 'scan') {
+    const w = M.waiters[d.rid]; if (!w) return;
+    if (t === 'scan') { clearTimeout(w.to); delete M.waiters[d.rid]; w.res(d); return; }
+    w.rows.push(...(d.rows || [])); w.got++;
+    if (w.got >= d.of) { clearTimeout(w.to); delete M.waiters[d.rid]; w.res(w.rows.sort((a, b) => a[0] - b[0])); }
+  }
+}
+function mqttCheck() {
+  if (S.mode !== 'mqtt' || !M.c) return;
+  if (M.online === false) setConn(false, 'kart çevrimdışı');
+  else if (M.lastMsg && Date.now() - M.lastMsg > 150000) setConn(false, 'kart 2,5 dakikadır veri göndermiyor');
+}
+function mqttReq(cmd, args) {
+  return new Promise((res, rej) => {
+    if (!M.c) return rej(new Error('bulut bağlantısı yok'));
+    const rid = Math.random().toString(36).slice(2, 10);
+    const w = { rows: [], got: 0, res, rej };
+    w.to = setTimeout(() => { delete M.waiters[rid]; rej(new Error('kart cevap vermedi')); }, 20000);
+    M.waiters[rid] = w;
+    M.c.publish(pfx() + 'cmd', JSON.stringify(Object.assign({ cmd, rid }, args)));
+  });
+}
+async function mqttApi(path) {
+  const u = new URL(path, 'http://x'), q = Object.fromEntries(u.searchParams);
+  switch (u.pathname) {
+    case '/api/status': if (!M.status) throw new Error('karttan henüz veri gelmedi'); return M.status;
+    case '/api/config': if (!M.config) throw new Error('ayar bilgisi yok'); return M.config;
+    case '/api/sessions': return M.sessions.slice().reverse().map(x => ({ start: fmtDT(x.start), end: fmtDT(x.end), hours: x.hours, maxC: x.maxC, kwh: x.kwh, cost: x.cost }));
+    case '/api/logs': return [];
+    case '/api/history': return { rows: await mqttReq('history', { minutes: +q.minutes || 360 }) };
+    case '/api/scan': return mqttReq('scan', { fc: +q.fc, start: +q.start, count: +q.count });
+  }
+  throw new Error('desteklenmiyor');
+}
+
 async function api(path) {
+  if (S.mode === 'mqtt') return mqttApi(path);
   const r = await fetch(S.base.replace(/\/$/, '') + path, { headers: S.key ? { 'X-Key': S.key } : {}, cache: 'no-store' });
   if (r.status === 401) throw new Error('Erişim anahtarı hatalı');
   if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -22,6 +95,7 @@ async function api(path) {
 
 /* ------------------------------------------------------------ durum */
 async function refresh() {
+  if (S.mode === 'mqtt') { mqttCheck(); return; }   // MQTT'de veri kart tarafından itilir
   try {
     const s = await api('/api/status');
     S.status = s; render(s);
@@ -266,20 +340,36 @@ async function scan() {
       r.rows.map(x => `<tr><td>${x.address}</td><td>${$('scFc').value === '1' ? 'bit' : x.modicon}</td><td>${x.uint16}</td><td>${x.int16}</td><td>${(x.int16 / 10).toFixed(1)}</td><td>${x.hex}</td></tr>`).join('') + '</table>';
   } catch (e) { $('scRes').textContent = 'Hata: ' + e.message; }
 }
+function applyConfig(c) {
+  S.zones = c.zones;
+  $('cfgInfo').innerHTML = `Mod: <b>${esc(c.mode)}</b>` + (c.link ? ` · Bağlantı ${esc(c.link)} (${esc(c.linkInfo || '')})` : '') +
+    ` · Port ${esc(c.serial.port)} ${c.serial.baud} ${esc(c.serial.parity)} · Slave ${c.serial.slaveId} · Fırın gücü ${c.powerKw} kW · ${c.pricePerKwh} ${esc(c.currency)}/kWh`;
+  if (!localStorage.getItem('c2p')) { $('c2p').value = c.powerKw; $('c2f').value = c.pricePerKwh; }
+  plan(); drawCharts();
+}
 async function loadConfig() {
-  try {
-    const c = await api('/api/config'); S.zones = c.zones;
-    $('cfgInfo').innerHTML = `Mod: <b>${esc(c.mode)}</b> · Port ${esc(c.serial.port)} ${c.serial.baud} ${esc(c.serial.parity)} · Slave ${c.serial.slaveId} · Fırın gücü ${c.powerKw} kW · ${c.pricePerKwh} ${esc(c.currency)}/kWh`;
-    if (!localStorage.getItem('c2p')) { $('c2p').value = c.powerKw; $('c2f').value = c.pricePerKwh; }
-    plan(); drawCharts();
-  } catch (e) { }
+  if (S.mode === 'mqtt') return;   // MQTT'de 'config' konusu gelince applyConfig çağrılır
+  try { applyConfig(await api('/api/config')); } catch (e) { }
+}
+function exportCsv() {
+  const rows = S.hist; if (!rows.length) return;
+  const lines = ['zaman;pv_C;sp_C;cikis_yuzde'].concat(rows.map(r => [new Date(r[0]).toLocaleString('tr-TR'), r[1] ?? '', r[2] ?? '', r[3] ?? ''].join(';').replace(/\./g, ',')));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv' }));
+  a.download = 'firin_' + new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-') + '.csv';
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+function showModeFields() {
+  const m = $('setMode').value;
+  $('mqttFields').hidden = m !== 'mqtt'; $('httpFields').hidden = m !== 'http';
 }
 
 /* ------------------------------------------------------------ başlat */
 function schedule() {
   clearInterval(S.timer); clearInterval(S.histTimer);
   S.timer = setInterval(() => { if (!document.hidden) refresh(); }, Math.max(1, S.poll) * 1000);
-  S.histTimer = setInterval(() => { if (!document.hidden) loadHistory(); }, 60000);
+  // MQTT'de geçmiş yalnız açılışta/aralık değişince istenir (veri kotası); canlı noktalar durumdan eklenir
+  S.histTimer = setInterval(() => { if (!document.hidden && S.mode !== 'mqtt') loadHistory(); }, 60000);
 }
 function init() {
   document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => {
@@ -293,11 +383,18 @@ function init() {
     b.onclick = () => { S.rangeMin = +b.dataset.m; localStorage.setItem('range', S.rangeMin); document.querySelectorAll('#range button').forEach(x => x.classList.toggle('on', x === b)); loadHistory(); };
   });
   $('setUrl').value = S.base; $('setKey').value = S.key; $('setPoll').value = S.poll; $('setSound').checked = S.sound;
+  $('setMode').value = S.mode; $('setMqttUrl').value = S.mq.url; $('setMqttUser').value = S.mq.user; $('setMqttPass').value = S.mq.pass; $('setDevId').value = S.mq.dev;
+  $('setMode').onchange = showModeFields; showModeFields();
+  $('csvBtn').onclick = exportCsv;
   $('saveSet').onclick = () => {
     S.base = $('setUrl').value.trim(); S.key = $('setKey').value; S.poll = +$('setPoll').value || 3; S.sound = $('setSound').checked;
+    S.mode = $('setMode').value;
+    S.mq = { url: $('setMqttUrl').value.trim(), user: $('setMqttUser').value.trim(), pass: $('setMqttPass').value, dev: $('setDevId').value.trim() || 'firin1' };
     localStorage.setItem('gw', S.base); localStorage.setItem('key', S.key); localStorage.setItem('poll', S.poll); localStorage.setItem('sound', S.sound ? '1' : '0');
+    localStorage.setItem('mode', S.mode); localStorage.setItem('mqUrl', S.mq.url); localStorage.setItem('mqUser', S.mq.user); localStorage.setItem('mqPass', S.mq.pass); localStorage.setItem('devId', S.mq.dev);
     if (S.sound && 'Notification' in window && Notification.permission === 'default') Notification.requestPermission();
-    schedule(); refresh(); loadHistory(); loadConfig();
+    S.hist = []; M.status = null; M.config = null; M.lastMsg = 0; M.online = null;
+    mqttStart(); schedule(); refresh(); loadHistory(); loadConfig();
   };
   $('scGo').onclick = scan;
   ['c1a', 'c1b', 'c1c', 'c2p', 'c2o', 'c2t', 'c2f', 'c2k', 'planStart'].forEach(id => $(id).oninput = calc);
@@ -306,8 +403,11 @@ function init() {
   saved.forEach(r => planRow(...r));
   bindHover();
   window.addEventListener('resize', () => drawCharts());
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) { refresh(); loadHistory(); } });
-  calc(); refresh(); loadHistory(); loadConfig(); schedule();
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    if (S.mode === 'mqtt') { if (!M.c) mqttStart(); } else { refresh(); loadHistory(); }
+  });
+  calc(); mqttStart(); refresh(); loadHistory(); loadConfig(); schedule();
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) navigator.serviceWorker.register('sw.js').catch(() => { });
 }
 init();
